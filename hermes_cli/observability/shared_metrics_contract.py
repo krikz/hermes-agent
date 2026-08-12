@@ -196,6 +196,7 @@ CLIENT_ARCHITECTURES: frozenset[str] = frozenset({
 CLIENT_INSTALL_METHODS: frozenset[str] = frozenset({
     "docker",
     "git",
+    "home-manager",
     "homebrew",
     "nixos",
     "pip",
