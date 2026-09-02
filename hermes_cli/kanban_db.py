@@ -6849,6 +6849,187 @@ def promote_task(
     return True, None
 
 
+def cascade_close_targets(
+    conn: sqlite3.Connection,
+    target_ids: Iterable[str],
+    *,
+    actor: str,
+    reason: Optional[str] = None,
+    summary: Optional[str] = None,
+    metadata: Optional[dict] = None,
+    on_behalf_of: Optional[str] = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Force-close a set of stale target tasks before completing the worker.
+
+    This is the process-fix for the ``stale-card-close-task-misses-target``
+    retro: a "close-X" worker would finish its own task without ever closing
+    the stale ``X`` it was created to retire, because (a) it didn't have a
+    direct claim on ``X``, and (b) the bare ``complete_task`` API treats
+    every id as the worker's own task.
+
+    Semantics per target, in this order:
+
+    1. If the target is already ``done`` or ``archived`` — no-op success.
+    2. If ``todo`` or ``blocked`` — :func:`promote_task` with ``force=True``.
+    3. :func:`complete_task` with the supplied ``reason`` / ``summary``.
+
+    Each target is closed in its **own** write transaction so a single
+    failure (unsatisfied parent, missing id, terminal state mismatch) does
+    not roll back the others. Every transition emits an audit event
+    (``cascade_close_target`` on the target, optionally an aggregator
+    ``cascade_close_targets`` event when ``on_behalf_of`` is supplied).
+
+    Parameters
+    ----------
+    conn:
+        Open sqlite3 connection (caller manages the lifecycle).
+    target_ids:
+        Iterable of task ids to close. ``None``, blanks and duplicates are
+        filtered out before processing. An empty iterable is a valid no-op.
+    actor:
+        Profile / user name recorded in audit events. Use the same value
+        you pass to :func:`complete_task` for the worker itself.
+    reason / summary / metadata:
+        Forwarded to :func:`complete_task` so the closing run on each
+        target has the same handoff text downstream workers / dashboards
+        would see from a hand-closed card. ``reason`` is also stored as
+        ``metadata.cascade_reason`` on the target's run for forensic
+        lookups, and the originating ``on_behalf_of`` worker id is
+        recorded under ``metadata.cascade_from``.
+    on_behalf_of:
+        The worker task id that asked for the cascade. When supplied an
+        additional ``cascade_close_targets`` event is appended on that
+        worker so the audit trail makes the relationship explicit.
+
+    Returns
+    -------
+    (closed, failed):
+        ``closed`` is the list of ids that successfully transitioned to
+        ``done``. ``failed`` maps id → human-readable reason for every
+        target that could not be closed. Caller decides what to do with
+        the partial result (typically: refuse to complete the worker if
+        ``failed`` is non-empty).
+    """
+    closed: list[str] = []
+    failed: dict[str, str] = {}
+
+    # Dedupe / sanitise first so the caller can pass a raw, possibly
+    # user-supplied list (e.g. extracted from body prose) without extra
+    # guarding.
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for raw in target_ids:
+        if not raw:
+            continue
+        tid = str(raw).strip()
+        if not tid or tid in seen:
+            continue
+        seen.add(tid)
+        cleaned.append(tid)
+
+    for tid in cleaned:
+        row = conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (tid,)
+        ).fetchone()
+        if row is None:
+            failed[tid] = f"task {tid} not found"
+            continue
+        prior = row["status"]
+        # Already-terminal targets are a successful no-op so callers can
+        # safely re-run the cascade without having to short-circuit
+        # themselves. This is what made the bare "complete yourself"
+        # pattern silently drift the targets away in the original bug.
+        if prior in ("done", "archived"):
+            closed.append(tid)
+            continue
+
+        promoted_ok = True
+        promotion_error: Optional[str] = None
+        if prior in ("todo", "blocked"):
+            promoted_ok, promotion_error = promote_task(
+                conn,
+                tid,
+                actor=actor,
+                reason=reason,
+                force=True,
+                dry_run=False,
+            )
+            if not promoted_ok:
+                failed[tid] = (
+                    f"promote failed ({prior} -> ready): {promotion_error}"
+                )
+                continue
+
+        # Carry the cascade provenance forward into the target's run
+        # metadata so downstream forensics ("who closed this and why?")
+        # don't have to scrape the event log.
+        target_meta = dict(metadata) if metadata else {}
+        if reason:
+            target_meta.setdefault("cascade_reason", reason)
+        if on_behalf_of:
+            target_meta["cascade_from"] = on_behalf_of
+
+        try:
+            ok = complete_task(
+                conn,
+                tid,
+                result=reason,
+                summary=summary,
+                metadata=target_meta or None,
+                expected_run_id=None,
+                fire_lifecycle_hook=True,
+            )
+        except HallucinatedCardsError as exc:
+            failed[tid] = (
+                f"complete rejected (hallucinated cards): {list(exc.phantom)}"
+            )
+            continue
+        except Exception as exc:  # pragma: no cover - defensive
+            failed[tid] = f"complete raised: {exc}"
+            continue
+        if not ok:
+            failed[tid] = (
+                "complete_task refused (unknown id or terminal state)"
+            )
+            continue
+        closed.append(tid)
+
+        # Per-target audit event so dashboards / retro tools can filter
+        # by "this was a cascade close, not a hand close".
+        _append_event(
+            conn,
+            tid,
+            "cascade_close_target",
+            {
+                "actor": actor,
+                "on_behalf_of": on_behalf_of,
+                "prior_status": prior,
+                "promoted": prior in ("todo", "blocked") and promoted_ok,
+                "reason_preview": (
+                    (reason or "")[:200] if reason else None
+                ),
+            },
+        )
+
+    if on_behalf_of and (closed or failed):
+        with write_txn(conn):
+            _append_event(
+                conn,
+                on_behalf_of,
+                "cascade_close_targets",
+                {
+                    "actor": actor,
+                    "closed": closed,
+                    "failed": failed,
+                    "reason_preview": (
+                        (reason or "")[:200] if reason else None
+                    ),
+                },
+            )
+
+    return closed, failed
+
+
 def _reclaim_dangling_run(
     conn: sqlite3.Connection, task_id: str, *, statuses, now: int, note: str,
 ) -> None:
