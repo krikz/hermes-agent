@@ -326,6 +326,44 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     b_set_wd.add_argument("path", nargs="?", default=None,
                           help="Absolute path to use as default workdir. Omit to clear.")
 
+    b_export = boards_sub.add_parser(
+        "export",
+        help="Export a board to a portable .tar.gz archive",
+        description=(
+            "Package a board's tasks, comments, links, history, and file "
+            "attachments into one archive that can be imported on another "
+            "machine. Claims, worker PIDs, chat subscriptions, and paths "
+            "belonging to this machine are stripped. Workspaces are never "
+            "included — they are rebuilt on demand."
+        ),
+    )
+    b_export.add_argument("slug", nargs="?", default=None,
+                          help="Board to export (default: the current board)")
+    b_export.add_argument("-o", "--output", default=None,
+                          help="Archive path (default: ./<slug>.tar.gz)")
+    b_export.add_argument("--no-attachments", action="store_true",
+                          help="Skip attachment files, keeping the archive small")
+    b_export.add_argument("--include-logs", action="store_true",
+                          help="Include per-task worker logs")
+    b_export.add_argument("--json", action="store_true")
+
+    b_import = boards_sub.add_parser(
+        "import",
+        help="Import a board archive as a new board",
+        description=(
+            "Import a .tar.gz produced by `hermes kanban boards export`. "
+            "The board always lands as a NEW board — the slug gains a "
+            "numeric suffix if it is already taken — so an import can "
+            "never overwrite or merge into a board you already have."
+        ),
+    )
+    b_import.add_argument("archive", help="Path to the .tar.gz archive")
+    b_import.add_argument("--as", dest="as_slug", default=None,
+                          help="Slug for the imported board (default: from the archive)")
+    b_import.add_argument("--switch", action="store_true",
+                          help="Switch to the imported board afterwards")
+    b_import.add_argument("--json", action="store_true")
+
     # --- create ---
     p_create = sub.add_parser("create", help="Create a new task")
     p_create.add_argument("title", help="Task title")
@@ -600,6 +638,22 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     p_complete.add_argument("--metadata", default=None,
                             help='JSON dict of structured facts (e.g. \'{"changed_files": [...], '
                                  '"tests_run": 12}\'). Stored on the closing run.')
+    p_complete.add_argument("--close-target", action="append", default=None,
+                            metavar="TARGET_ID",
+                            help="Cascade-close one or more stale target task ids before "
+                                 "completing the worker itself. Each target is promoted (with "
+                                 "--force if it is todo/blocked) and then completed with the "
+                                 "same --result / --summary / --metadata. May be repeated. "
+                                 "If any target fails to close the worker is NOT marked done "
+                                 "and a non-zero exit is returned. This implements the "
+                                 "stale-card-close-task-misses-target retro: a 'close-X' "
+                                 "worker must retire X, not just itself.")
+    p_complete.add_argument("--allow-cascade-failure", action="store_true",
+                            help="With --close-target, complete the worker even if some "
+                                 "targets could not be closed. Without this flag any "
+                                 "failure aborts the worker complete. Closed targets "
+                                 "still transition normally; only the failed ones are "
+                                 "reported.")
 
     p_edit = sub.add_parser(
         "edit",
@@ -1268,6 +1322,10 @@ def _dispatch_boards(args: argparse.Namespace) -> int:
         return _cmd_boards_rename(args)
     if sub == "set-default-workdir":
         return _cmd_boards_set_default_workdir(args)
+    if sub == "export":
+        return _cmd_boards_export(args)
+    if sub == "import":
+        return _cmd_boards_import(args)
     print(f"kanban boards: unknown action {sub!r}", file=sys.stderr)
     return 2
 
@@ -1440,6 +1498,64 @@ def _cmd_boards_set_default_workdir(args: argparse.Namespace) -> int:
         print(f"Board {normed!r} default workdir set to {new_val!r}.")
     else:
         print(f"Board {normed!r} default workdir cleared.")
+    return 0
+
+
+def _cmd_boards_export(args: argparse.Namespace) -> int:
+    from hermes_cli import kanban_transfer
+    from hermes_cli.sizefmt import format_bytes
+
+    slug = args.slug or kb.get_current_board()
+    output = args.output or f"{slug}.tar.gz"
+    try:
+        res = kanban_transfer.export_board(
+            slug,
+            output,
+            include_attachments=not args.no_attachments,
+            include_logs=args.include_logs,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"kanban boards export: {exc}", file=sys.stderr)
+        return 1
+
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    counts = res["counts"]
+    print(f"Exported board {res['board']!r} → {res['archive']}")
+    print(f"  Size:        {format_bytes(res['size'])}")
+    print(f"  Tasks:       {counts['tasks']}")
+    print(f"  Comments:    {counts['task_comments']}")
+    print(f"  Attachments: {counts['attachment_files']}")
+    print("Import it with `hermes kanban boards import <archive>`.")
+    return 0
+
+
+def _cmd_boards_import(args: argparse.Namespace) -> int:
+    from hermes_cli import kanban_transfer
+
+    try:
+        res = kanban_transfer.import_board(
+            args.archive, args.as_slug, activate=args.switch
+        )
+    except (OSError, ValueError) as exc:
+        print(f"kanban boards import: {exc}", file=sys.stderr)
+        return 1
+
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    print(f"Imported board {res['board']!r} ({res['name']}).")
+    if res["renamed"]:
+        print(f"  Renamed from {res['requested_board']!r} — that slug was taken.")
+    print(f"  Path:  {res['path']}")
+    print(f"  Tasks: {res['counts']['tasks']}")
+    for warning in res["warnings"]:
+        print(f"  Note:  {warning}")
+    if res["activated"]:
+        print(f"  Active board is now {res['board']!r}.")
+    else:
+        print(f"  Switch to it with `hermes kanban boards switch {res['board']}`.")
     return 0
 
 
@@ -2272,8 +2388,76 @@ def _cmd_complete(args: argparse.Namespace) -> int:
         except (ValueError, json.JSONDecodeError) as exc:
             print(f"kanban: --metadata: {exc}", file=sys.stderr)
             return 2
+
+    # Cascade-close: a "close-X" worker may list the stale targets it was
+    # created to retire. They must actually transition to done before we
+    # mark the worker itself done; otherwise we'd reproduce the
+    # stale-card-close-task-misses-target retro. Refuse early on obvious
+    # user mistakes instead of letting the DB transaction bounce them.
+    close_targets = list(getattr(args, "close_target", None) or [])
+    allow_cascade_failure = bool(getattr(args, "allow_cascade_failure", False))
+    if close_targets:
+        for worker_tid in ids:
+            for target_tid in close_targets:
+                if target_tid == worker_tid:
+                    print(
+                        f"kanban: --close-target {target_tid} cannot equal "
+                        f"the worker task id {worker_tid} being completed; "
+                        f"drop it from --close-target (you do not need to "
+                        f"cascade-close yourself).",
+                        file=sys.stderr,
+                    )
+                    return 2
+        # Duplicate targets across --close-target flags collapse inside
+        # cascade_close_targets; we only need the sanitisation guard.
+        seen: set[str] = set()
+        deduped: list[str] = []
+        for tid in close_targets:
+            tid = str(tid).strip()
+            if not tid or tid in seen:
+                continue
+            seen.add(tid)
+            deduped.append(tid)
+        close_targets = deduped
+    actor = _profile_author()
+
     failed: list[str] = []
     with kb.connect_closing() as conn:
+        # Step 1: cascade-close stale targets first. Each target is closed
+        # in its own transaction so a single failure (unsatisfied parent,
+        # missing id, terminal state mismatch) does not poison the rest of
+        # the batch. We refuse to mark the worker done unless every target
+        # transitioned, unless --allow-cascade-failure was passed.
+        if close_targets:
+            worker_id_for_event = ids[0] if len(ids) == 1 else None
+            closed, cascade_failed = kb.cascade_close_targets(
+                conn,
+                close_targets,
+                actor=actor,
+                reason=args.result,
+                summary=summary,
+                metadata=metadata,
+                on_behalf_of=worker_id_for_event,
+            )
+            for tid in closed:
+                print(f"Cascade-closed {tid}")
+            for tid, why in cascade_failed.items():
+                print(
+                    f"kanban: cascade-close of {tid} failed: {why}",
+                    file=sys.stderr,
+                )
+            if cascade_failed and not allow_cascade_failure:
+                print(
+                    "kanban: --close-target failed for one or more ids; "
+                    "worker task NOT marked done. Re-run after the target "
+                    "blocker clears, or pass --allow-cascade-failure to "
+                    "complete the worker anyway.",
+                    file=sys.stderr,
+                )
+                return 1
+
+        # Step 2: complete the worker task(s) themselves. Same code path
+        # as before, untouched for non-cascade callers.
         for tid in ids:
             # Goal-mode judge gate (mirrors tools/kanban_tools.py). Apply it
             # to every terminal handoff so request-review cannot bypass the
