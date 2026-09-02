@@ -743,9 +743,75 @@ def _handle_complete(args: dict, **kw) -> str:
         )
     metadata = _stamp_worker_session_metadata(tid, metadata)
     board = args.get("board")
+    # Cascade-close: a "close-X" worker may list stale target ids it was
+    # explicitly created to retire. They must actually transition to done
+    # before the worker itself is closed; otherwise we'd reproduce the
+    # stale-card-close-task-misses-target retro. Targets are NOT subject
+    # to the worker task ownership guard — bypassing it for an explicit
+    # cascade is the whole point of the flag.
+    close_targets_raw = args.get("close_target")
+    allow_cascade_failure = bool(args.get("allow_cascade_failure", False))
+    close_targets: list[str] = []
+    if close_targets_raw is not None:
+        if isinstance(close_targets_raw, str):
+            close_targets_raw = [close_targets_raw]
+        if not isinstance(close_targets_raw, (list, tuple)):
+            return tool_error(
+                f"close_target must be a list of task ids, got "
+                f"{type(close_targets_raw).__name__}"
+            )
+        for raw in close_targets_raw:
+            if raw is None:
+                continue
+            s = str(raw).strip()
+            if s and s not in close_targets:
+                close_targets.append(s)
+        if any(t == tid for t in close_targets):
+            return tool_error(
+                f"close_target cannot equal the worker task id {tid}; "
+                f"drop it from the list (you do not need to cascade-close "
+                f"yourself)."
+            )
     try:
         kb, conn = _connect(board=board)
         try:
+            # Step 1: cascade-close stale targets before we mark the
+            # worker itself done. Each target is closed in its own write
+            # transaction so a single failure does not poison the rest.
+            # When allow_cascade_failure=False (the safe default) any
+            # failure aborts the worker complete so it can retry.
+            cascade_failed: dict[str, str] = {}
+            if close_targets:
+                # Actor name is best-effort: the orchestrator-side CLI
+                # supplies _profile_author(); tool calls from a worker
+                # process don't, but the cascade-close audit is still
+                # useful even when actor just reads "worker". The run
+                # row's `current_run_id` already pins the worker task.
+                actor = os.environ.get("HERMES_KANBAN_PROFILE") or "worker"
+                _closed, cascade_failed = kb.cascade_close_targets(
+                    conn,
+                    close_targets,
+                    actor=actor,
+                    reason=result,
+                    summary=summary,
+                    metadata=metadata,
+                    on_behalf_of=tid,
+                )
+                for _cid in _closed:
+                    pass  # closed ok; events already audited
+                if cascade_failed and not allow_cascade_failure:
+                    bullets = "; ".join(
+                        f"{k}: {v}" for k, v in cascade_failed.items()
+                    )
+                    return tool_error(
+                        f"kanban_complete blocked: cascade-close failed "
+                        f"for {len(cascade_failed)} target(s): {bullets}. "
+                        f"Your task is still in-flight (no state change). "
+                        f"Retry kanban_complete after the target blocker "
+                        f"clears, or pass allow_cascade_failure=True to "
+                        f"complete the worker as a best-effort close."
+                    )
+
             # Goal-mode pre-completion judge gate (Issue #38367).
             # Prevent workers from bypassing the auxiliary judge by
             # calling kanban_complete before acceptance criteria are met.
@@ -804,7 +870,14 @@ def _handle_complete(args: dict, **kw) -> str:
                     f"could not complete {tid} (unknown id or already terminal)"
                 )
             run = kb.latest_run(conn, tid)
-            return _ok(task_id=tid, run_id=run.id if run else None)
+            payload = {"task_id": tid, "run_id": run.id if run else None}
+            if close_targets:
+                payload["cascade_closed"] = list(
+                    t for t in close_targets if t not in cascade_failed
+                )
+                if cascade_failed:
+                    payload["cascade_failed"] = cascade_failed
+            return _ok(**payload)
         finally:
             conn.close()
     except ValueError as e:
@@ -1848,6 +1921,39 @@ KANBAN_COMPLETE_SCHEMA = {
                     "workspace are copied to durable task attachments before "
                     "cleanup; a missing declared scratch artifact keeps the "
                     "task in-flight so you can fix the path and retry."
+                ),
+            },
+            "close_target": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Optional list of stale task ids this worker was "
+                    "explicitly created to retire. Each target is promoted "
+                    "(with --force if it is todo/blocked) and then completed "
+                    "with the same summary / result / metadata before the "
+                    "worker task itself is closed. If any target fails to "
+                    "close, the worker task stays in-flight and a tool "
+                    "error is returned so you can retry after the target "
+                    "blocker clears. Set ``allow_cascade_failure=True`` "
+                    "to complete the worker anyway when you need a "
+                    "best-effort close. This is the "
+                    "stale-card-close-task-misses-target retro fix: a "
+                    "'close-X' worker must retire X, not just itself. "
+                    "Target ids are NOT subject to the worker task "
+                    "ownership guard; bypassing it for an explicit "
+                    "cascade is the whole point."
+                ),
+            },
+            "allow_cascade_failure": {
+                "type": "boolean",
+                "default": False,
+                "description": (
+                    "With ``close_target``, complete the worker even if "
+                    "some targets could not be closed. Without this "
+                    "flag any cascade failure aborts the worker "
+                    "complete. Closed targets still transition normally; "
+                    "only the failed ones are reported. Use sparingly — "
+                    "the default is the safe path."
                 ),
             },
             "board": _board_schema_prop(),
